@@ -1,0 +1,8 @@
+subscriptions/
+*.log
+__pycache__/
+*.pyc
+mihomo
+mihomo.exe
+config_*.yaml
+cache.db
