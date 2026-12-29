@@ -21,6 +21,14 @@ var Sources = map[string]string{
 	"anaer_clash.yaml":         "https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml",
 }
 
+// GitHub 代理镜像（拉订阅时自动回退，避免直连被墙/限速）
+var GitHubMirrors = []string{
+	"https://gh-proxy.com/",
+	"https://ghfast.top/",
+	"https://ghproxy.net/",
+	"https://mirror.ghproxy.com/",
+}
+
 // Proxy 是一个节点定义（保留原始 YAML 字段）
 type Proxy struct {
 	Name   string
@@ -30,23 +38,47 @@ type Proxy struct {
 	Raw    map[string]interface{}
 }
 
+// fetchWithMirrors 先直连，失败则依次走 GitHub 镜像
+func fetchWithMirrors(client *http.Client, url string) ([]byte, error) {
+	// 1. 直连
+	if data, err := httpGet(client, url); err == nil && len(data) > 100 {
+		return data, nil
+	}
+	// 2. 走镜像
+	for _, m := range GitHubMirrors {
+		if data, err := httpGet(client, m+url); err == nil && len(data) > 100 {
+			fmt.Printf("  (via mirror %s)\n", m)
+			return data, nil
+		}
+	}
+	return nil, fmt.Errorf("all mirrors failed")
+}
+
+func httpGet(client *http.Client, url string) ([]byte, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
 // FetchSubs 拉取所有订阅到 subDir，返回成功/失败数
 func FetchSubs(subDir string) (ok, fail int) {
 	os.MkdirAll(subDir, 0755)
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 40 * time.Second}
 	for name, url := range Sources {
-		req, _ := http.NewRequest("GET", url, nil)
-		req.Header.Set("User-Agent", "Mozilla/5.0")
-		resp, err := client.Do(req)
+		data, err := fetchWithMirrors(client, url)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", name, err)
-			fail++
-			continue
-		}
-		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if len(data) < 100 {
-			fmt.Fprintf(os.Stderr, "FAIL %s: too small (%d)\n", name, len(data))
 			fail++
 			continue
 		}
