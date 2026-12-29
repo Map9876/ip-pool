@@ -19,7 +19,13 @@ type Region struct {
 	Regex   bool // 是否用正则兜底匹配
 }
 
-// 地区表（用户要的是泰国/马来西亚/台湾等，每地区一个端口）
+// 单端口设计：所有地区共用一个代理端口，靠 YAML 里的 PROXY 选择组切换地区
+const (
+	SinglePort = 17940
+	SingleCtrl = 9140
+)
+
+// 地区表（地区名 → 关键词，用于从订阅节点名里筛选）
 var Regions = []Region{
 	{Name: "TH", Kws: []string{"泰国", "泰國", "thailand", "🇹🇭", "bangkok", "曼谷"}, Port: 17941, Ctrl: 9141},
 	{Name: "MY", Kws: []string{"马来西亚", "馬來西亞", "malaysia", "🇲🇾", "kuala"}, Port: 17942, Ctrl: 9142},
@@ -126,4 +132,70 @@ func WriteConfig(dir string, region Region, proxies []Proxy) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// BuildUnifiedConfig 生成单端口 mihomo 配置：
+// 所有地区节点都放进来，每个地区一个 url-test 组（XX-AUTO），
+// 再由顶层选择组 PROXY 控制当前用哪个地区（等价 Clash GUI 里点按钮）。
+func BuildUnifiedConfig(byRegion map[string][]Proxy) (string, error) {
+	var rawProxies []map[string]interface{}
+	var groups []interface{}
+	var autoNames []string
+
+	for _, r := range Regions {
+		ps := byRegion[r.Name]
+		if len(ps) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(ps))
+		for _, p := range ps {
+			raw := map[string]interface{}{}
+			for k, v := range p.Raw {
+				raw[k] = v
+			}
+			raw["name"] = p.Name
+			rawProxies = append(rawProxies, raw)
+			names = append(names, p.Name)
+		}
+		groups = append(groups, map[string]interface{}{
+			"name":      r.Name + "-AUTO",
+			"type":      "url-test",
+			"url":       "https://www.gstatic.com/generate_204",
+			"interval":  120,
+			"tolerance": 80,
+			"lazy":      false,
+			"proxies":   names,
+		})
+		autoNames = append(autoNames, r.Name+"-AUTO")
+	}
+	if len(rawProxies) == 0 {
+		return "", fmt.Errorf("no proxies for any region")
+	}
+	selectGroup := map[string]interface{}{
+		"name":    "PROXY",
+		"type":    "select",
+		"proxies": append(append([]string{}, autoNames...), "DIRECT"),
+	}
+	groups = append([]interface{}{selectGroup}, groups...)
+
+	cfg := map[string]interface{}{
+		"mixed-port":          SinglePort,
+		"allow-lan":           false,
+		"mode":                "rule",
+		"log-level":           "warning",
+		"external-controller": fmt.Sprintf("127.0.0.1:%d", SingleCtrl),
+		"dns": map[string]interface{}{
+			"enable":        true,
+			"enhanced-mode": "fake-ip",
+			"nameserver":    []string{"8.8.8.8", "1.1.1.1"},
+		},
+		"proxies":     rawProxies,
+		"proxy-groups": groups,
+		"rules":       []string{"MATCH,PROXY"},
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
